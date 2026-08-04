@@ -1,0 +1,51 @@
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: gateway-hpa
+  namespace: llm-platform
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: gateway
+  minReplicas: 1
+  maxReplicas: 5
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          # Percentage of the pod's CPU *request* (100m), not of a whole core.
+          # So this scales out once average usage exceeds 50m per pod.
+          #
+          # 50% rather than the more usual 70% because the gateway does real
+          # per-request CPU work -- JSON decode, rate-limit check, re-encode,
+          # HTTP forward -- which makes CPU an honest proxy for load on this
+          # component. The lower threshold also keeps the autoscaler visibly
+          # responsive during a short load test.
+          #
+          # The same logic is exactly why vLLM is NOT autoscaled: inference is
+          # memory-bandwidth bound, so its CPU stays low even at saturation.
+          # Queue-depth scaling via KEDA would be the right tool there.
+          type: Utilization
+          averageUtilization: 50
+  behavior:
+    scaleUp:
+      # React quickly to load arriving.
+      stabilizationWindowSeconds: 30
+      policies:
+        - type: Percent
+          value: 100 # at most double the replica count...
+          periodSeconds: 30
+        - type: Pods
+          value: 2 # ...and at most +2 pods, per 30s window
+          periodSeconds: 30
+      selectPolicy: Max
+    scaleDown:
+      # Deliberately slow. Scaling in early would thrash between load-test
+      # scenarios and could drop pods that are still draining requests.
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 60

@@ -1,0 +1,10 @@
+# Compiled gateway binary (built inside Docker, never committed)
+gateway/gateway
+
+# Local env / secrets
+*.env
+.env
+
+# Locust output
+load-testing/results/
+*.csv

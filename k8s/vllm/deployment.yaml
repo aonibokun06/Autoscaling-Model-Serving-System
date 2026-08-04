@@ -1,0 +1,118 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm
+  namespace: llm-platform
+  labels:
+    app: vllm
+spec:
+  # Fixed at 1. The HPA scales the gateway, not vLLM: inference is memory
+  # bandwidth bound, so CPU utilization is a poor proxy for inference capacity.
+  # Scaling this would also mean loading a second copy of the model.
+  replicas: 1
+  selector:
+    matchLabels:
+      app: vllm
+  strategy:
+    # Model load takes ~60s and the node cannot hold two vLLM pods at once,
+    # so replace the old pod before starting the new one.
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: vllm
+    spec:
+      securityContext:
+        # vLLM's CPU backend calls NUMA syscalls (get_mempolicy, migrate_pages)
+        # that the default seccomp profile blocks. Without these it still runs,
+        # but logs "Operation not permitted" and loses memory-locality tuning.
+        seccompProfile:
+          type: Unconfined
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai-cpu:latest-arm64
+          # Image is side-loaded via `minikube image load`, not pulled from a
+          # registry. IfNotPresent uses the local copy but still allows a pull
+          # if it is ever missing.
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            capabilities:
+              add: ["SYS_NICE"]
+          # The model name is a positional arg to this image's entrypoint.
+          args:
+            - facebook/opt-125m
+            # float16 is unstable on torch CPU; vLLM docs recommend bfloat16.
+            - --dtype=bfloat16
+            # Caps context length, which caps KV cache allocation.
+            - --max-model-len=512
+            - --host=0.0.0.0
+            - --port=8000
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            # KV cache size in GiB. Must fit inside the memory limit below
+            # alongside model weights, the torch runtime, AND the /dev/shm
+            # tmpfs, which also counts against the container's memory limit.
+            # 1Gi is ample for OPT-125M at --max-model-len=512.
+            - name: VLLM_CPU_KVCACHE_SPACE
+              value: "1"
+            # Leave one core for the API server process so inference threads
+            # do not starve request handling.
+            - name: VLLM_CPU_NUM_OF_RESERVED_CPU
+              value: "1"
+          resources:
+            requests:
+              memory: "3Gi"
+              cpu: "2"
+            limits:
+              # Sized against a 7.65Gi node: this leaves ~2Gi for five gateway
+              # replicas at peak HPA scale plus Prometheus. Raised from 4Gi
+              # after an OOMKill during model load.
+              memory: "5Gi"
+              cpu: "3"
+          # Startup takes ~60s: weight download, then torch inductor kernel
+          # compilation. A startupProbe gives that a generous budget while
+          # keeping readiness and liveness fast once the model is up. This is
+          # cleaner than long initialDelaySeconds, which would also delay
+          # detection of a genuinely wedged pod later in its life.
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            failureThreshold: 30 # up to 300s to become ready
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 30
+            failureThreshold: 3
+          volumeMounts:
+            - name: shm
+              mountPath: /dev/shm
+            - name: hf-cache
+              mountPath: /root/.cache/huggingface
+      volumes:
+        # Docker defaults /dev/shm to 64Mi. vLLM's worker processes communicate
+        # over shared memory and crash without more headroom.
+        #
+        # medium: Memory makes this a tmpfs, so whatever it holds is charged to
+        # the container's memory limit. Keep sizeLimit tight: with a single
+        # worker (world_size=1) shm traffic is small, and 2Gi here was enough
+        # to push the pod over its limit and get it OOMKilled.
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Gi
+        # Model weights re-download on every pod start. Fine for OPT-125M
+        # (~8s); swap this for a PersistentVolumeClaim before serving a
+        # multi-gigabyte model like Gemma 2B.
+        - name: hf-cache
+          emptyDir: {}

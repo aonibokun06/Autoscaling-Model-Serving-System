@@ -1,0 +1,83 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  namespace: llm-platform
+  labels:
+    app: gateway
+spec:
+  # Starting point only. The HPA owns this field once it is running, so do not
+  # expect it to stay at 1 -- and avoid re-applying this manifest mid-test, as
+  # that would briefly reset the replica count the HPA has chosen.
+  replicas: 1
+  selector:
+    matchLabels:
+      app: gateway
+  template:
+    metadata:
+      labels:
+        app: gateway
+      annotations:
+        # Consumed by the Prometheus scrape config in Step 6.
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
+    spec:
+      securityContext:
+        # The image is distroless :nonroot, so this asserts what the Dockerfile
+        # already sets. If someone later swaps in an image that runs as root,
+        # the pod fails to start instead of silently gaining privilege.
+        runAsNonRoot: true
+        # Stated explicitly because runAsNonRoot cannot be satisfied by a
+        # username alone -- Kubernetes needs a numeric UID it can compare
+        # against 0. 65532 is distroless's nonroot user.
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: gateway
+          image: gateway:v1
+          # Side-loaded via `minikube image load`; there is no registry to pull
+          # from, so this must not be Always.
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: gateway-config
+            - secretRef:
+                name: gateway-secret
+          resources:
+            # The request is what the HPA measures against: at a 50% CPU
+            # target, scaling triggers once average usage exceeds 50m per pod.
+            # Deliberately small so the autoscaler responds visibly under a
+            # modest Locust load.
+            requests:
+              memory: "64Mi"
+              cpu: "100m"
+            limits:
+              memory: "256Mi"
+              cpu: "500m"
+          # A Go binary is listening within milliseconds, so no startupProbe is
+          # warranted here -- unlike vLLM, which needs ~65s to load a model.
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            failureThreshold: 3

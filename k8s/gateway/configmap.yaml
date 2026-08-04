@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gateway-config
+  namespace: llm-platform
+data:
+  # Kubernetes DNS name of the vLLM Service. This is the whole reason the
+  # gateway reads its upstream from the environment: the same image runs
+  # locally against localhost:8000 and in-cluster against the Service.
+  VLLM_URL: "http://vllm-service:8000"
+
+  # Must match the model vLLM was started with; the gateway sends this in the
+  # "model" field of every /v1/completions call.
+  MODEL_NAME: "facebook/opt-125m"
+
+  # Upstream timeout. Generous because CPU inference is slow, but still below
+  # Locust's 30s client timeout so the gateway returns a clean 502 rather than
+  # leaving the caller to time out on its own.
+  REQUEST_TIMEOUT: "25s"
