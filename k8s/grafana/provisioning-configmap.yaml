@@ -1,0 +1,44 @@
+# Grafana provisioning: both the Prometheus connection and the dashboard
+# loader are declared as files, so a fresh pod comes up fully configured with
+# no clicking. Nothing here is stored in Grafana's own database, which matters
+# because that database is an emptyDir and dies with the pod.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-provisioning
+  namespace: llm-platform
+data:
+  # Mounted at /etc/grafana/provisioning/datasources/
+  datasources.yaml: |
+    apiVersion: 1
+    datasources:
+      - name: Prometheus
+        type: prometheus
+        # Fixed uid so the dashboard JSON can reference this datasource by
+        # name rather than by a randomly generated id.
+        uid: prometheus
+        access: proxy
+        url: http://prometheus-service:9090
+        isDefault: true
+        editable: false
+        jsonData:
+          # Matches Prometheus's global scrape_interval. Tells Grafana the
+          # finest resolution worth requesting, so it does not ask for points
+          # that cannot exist.
+          timeInterval: 15s
+
+  # Mounted at /etc/grafana/provisioning/dashboards/
+  dashboards.yaml: |
+    apiVersion: 1
+    providers:
+      - name: llm-platform
+        orgId: 1
+        folder: ""
+        type: file
+        disableDeletion: false
+        # Re-reads the directory periodically, so editing the dashboard
+        # ConfigMap and waiting a moment is enough to see changes.
+        updateIntervalSeconds: 30
+        allowUiUpdates: true
+        options:
+          path: /var/lib/grafana/dashboards

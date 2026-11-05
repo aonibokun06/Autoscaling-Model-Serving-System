@@ -4,6 +4,8 @@
 // proxies inference requests to a vLLM server speaking the OpenAI-compatible
 // completions API. Prometheus metrics are exposed on /metrics and drive the
 // CPU-based HPA's sibling dashboards.
+
+// Builds executable program
 package main
 
 import (
@@ -38,12 +40,18 @@ const (
 // so an unauthenticated flood can't create unbounded label cardinality.
 const clientUnknown = "unknown"
 
+// The four numbers this gateway publishes about itself. Prometheus reads them
+// off /metrics every few seconds and stores the history; Grafana graphs them,
+// and the HPA uses them to decide when to add pods. Nothing here changes how a
+// request is handled — this is purely the gateway reporting what it just did.
 var (
+	// Total requests handled, split by outcome and by which key called.
 	requestsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "gateway_requests_total",
 		Help: "Total gateway requests by outcome and calling client.",
 	}, []string{"status", "client"})
 
+	// How long requests took, sorted into the time buckets listed below.
 	requestDuration = promauto.NewHistogramVec(prometheus.HistogramOpts{
 		Name: "gateway_request_duration_seconds",
 		Help: "End-to-end gateway request latency, including time spent in vLLM.",
@@ -52,11 +60,13 @@ var (
 		Buckets: []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 30},
 	}, []string{"status"})
 
+	// Just the rejected-for-going-too-fast requests, counted per caller.
 	rateLimitedTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "gateway_rate_limited_total",
 		Help: "Requests rejected by the per-client token bucket.",
 	}, []string{"client"})
 
+	// How many requests are inside the gateway right now (goes up and down).
 	activeRequests = promauto.NewGauge(prometheus.GaugeOpts{
 		Name: "gateway_active_requests",
 		Help: "Requests currently in flight through the gateway.",

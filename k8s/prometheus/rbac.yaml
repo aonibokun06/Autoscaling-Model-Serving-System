@@ -1,0 +1,33 @@
+# Prometheus discovers scrape targets by querying the Kubernetes API, which
+# requires explicit permission. Without this it starts fine but finds zero
+# targets and reports "forbidden" in its logs.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus
+  namespace: llm-platform
+---
+apiVersion: rbac.authorization.k8s.io/v1
+# ClusterRole rather than Role because service discovery reads at cluster
+# scope even when the scrape config filters to a single namespace.
+kind: ClusterRole
+metadata:
+  name: prometheus
+rules:
+  - apiGroups: [""]
+    resources: ["nodes", "services", "endpoints", "pods"]
+    # Read-only. Prometheus never mutates cluster state.
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: prometheus
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: prometheus
+subjects:
+  - kind: ServiceAccount
+    name: prometheus
+    namespace: llm-platform

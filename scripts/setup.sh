@@ -69,6 +69,7 @@ kubectl apply -f "$REPO_ROOT/k8s/namespace.yaml"
 kubectl apply -f "$REPO_ROOT/k8s/vllm/"
 kubectl apply -f "$REPO_ROOT/k8s/gateway/"
 kubectl apply -f "$REPO_ROOT/k8s/prometheus/" 2>/dev/null || warn "k8s/prometheus/ not present yet, skipping"
+kubectl apply -f "$REPO_ROOT/k8s/grafana/" 2>/dev/null || warn "k8s/grafana/ not present yet, skipping"
 
 # Ensure the gateway picks up any rebuilt image or changed Secret.
 kubectl rollout restart deployment/gateway -n "$NAMESPACE"
@@ -100,6 +101,11 @@ Then, in another terminal:
       -H "X-API-Key: sk-load-local-dev" \\
       -H "Content-Type: application/json" \\
       -d '{"prompt":"Hello","max_tokens":32}'
+
+Dashboards and metrics:
+
+    kubectl port-forward -n $NAMESPACE svc/grafana-service 3000:3000     # Grafana
+    kubectl port-forward -n $NAMESPACE svc/prometheus-service 9090:9090  # Prometheus
 
 Watch autoscaling during a load test:
 

@@ -1,4 +1,4 @@
-# Autoscaling Model Serving System
+# Autoscaling Model Serving System (*Not Completed Yet*)
 
 An LLM serving platform on Kubernetes: a Go API gateway handling authentication
 and per-client rate limiting, vLLM running real inference, Prometheus scraping
@@ -25,6 +25,9 @@ engine itself.
                     │   └──────────┘   ┌──────────────▼─────────┐  │
                     │                  │  Prometheus (:9090)    │  │
                     │                  │  scrapes both /metrics │  │
+                    │                  └───────────┬────────────┘  │
+                    │                  ┌───────────▼────────────┐  │
+                    │                  │  Grafana (:3000)       │  │
                     │                  └────────────────────────┘  │
                     └──────────────────────────────────────────────┘
 ```
@@ -40,8 +43,9 @@ and rate limiting actual enforcement rather than a suggestion.
 | [`gateway/`](gateway/) | Go + Gin. API-key auth, per-client token bucket, proxy to vLLM, Prometheus metrics, `/health` for probes. |
 | [`k8s/vllm/`](k8s/vllm/) | vLLM 0.26 CPU backend serving `facebook/opt-125m`. Single fixed replica. |
 | [`k8s/gateway/`](k8s/gateway/) | Deployment, NodePort Service, ConfigMap, Secret, HPA. |
-| [`k8s/prometheus/`](k8s/prometheus/) | *(pending)* Scrape config for both gateway and vLLM. |
-| [`load-testing/`](load-testing/) | *(pending)* Locust suite across four load scenarios. |
+| [`k8s/prometheus/`](k8s/prometheus/) | Pod-level service discovery scraping both gateway and vLLM every 15s. |
+| [`k8s/grafana/`](k8s/grafana/) | Provisioned datasource and a 9-panel dashboard, both version-controlled. |
+| [`load-testing/`](load-testing/) | Locust suite: mixed prompt lengths across four load scenarios. |
 
 ## Quickstart
 
@@ -103,7 +107,9 @@ Local minikube on an M-series Mac (8 CPU, 7.65 GB allocatable to the node).
 
 ### Load test results
 
-*Pending — Step 7. Table to be filled from the Locust suite.*
+Run with `./scripts/run-load-test.sh` (see [Load testing](#load-testing)).
+
+*Not yet run — table below is the shape the suite produces.*
 
 | Scenario | Users | P50 | P95 | P99 | RPS | Gateway pods | Rate limited |
 |---|---|---|---|---|---|---|---|
@@ -111,6 +117,86 @@ Local minikube on an M-series Mac (8 CPU, 7.65 GB allocatable to the node).
 | Light | 5 | | | | | | |
 | Medium | 10 | | | | | | |
 | Heavy | 20 | | | | | | |
+
+## Dashboards
+
+```bash
+kubectl port-forward -n llm-platform svc/grafana-service 3000:3000
+```
+
+Open <http://localhost:3000> — anonymous access is enabled for local use, so
+there is no login, and it opens directly on the platform dashboard.
+
+Both the Prometheus datasource and the dashboard are **provisioned from
+ConfigMaps**, not clicked together in the UI. Grafana's own storage is an
+`emptyDir`, so anything created through the UI is lost when the pod restarts;
+declaring them as files means a fresh pod comes up fully configured. Editing
+[`k8s/grafana/dashboards-configmap.yaml`](k8s/grafana/dashboards-configmap.yaml)
+and re-applying updates the dashboard within 30s.
+
+Nine panels across two rows:
+
+| Row | Panels |
+|---|---|
+| Gateway | replica count, request rate by status (stacked), in-flight requests, latency p50/p95/p99, request rate per API key |
+| vLLM | prompt and generation tokens/sec, time-to-first-token p50/p95, scheduler queue (running vs waiting), KV cache utilization |
+
+The replica-count panel is `count(gateway_active_requests)` — one series exists
+per scraped pod, so counting them *is* the live replica count. That only works
+because Prometheus discovers pods rather than scraping through the Service.
+
+Prometheus's own UI is still available at
+`kubectl port-forward -n llm-platform svc/prometheus-service 9090:9090` and is
+the better tool for ad-hoc PromQL and checking scrape target health.
+
+## Load testing
+
+```bash
+pip install -r load-testing/requirements.txt
+./scripts/run-load-test.sh              # all four scenarios, ~20 min
+./scripts/run-load-test.sh medium       # one scenario
+COOLDOWN=300 ./scripts/run-load-test.sh # full HPA scale-down between runs
+```
+
+Traffic is a weighted mix of prompt sizes — 50% short (~15 tokens), 35% medium
+(~75), 15% long (~175) — with 1–3s think time per user, sized so prompt plus
+completion always fits vLLM's `--max-model-len=512`.
+
+Locust cannot see Kubernetes, so the runner samples the HPA every 10s in
+parallel and writes `<scenario>_hpa.log` next to each stats CSV. That is what
+makes the replica column in the results table real rather than anecdotal.
+
+The suite reaches the gateway through `minikube service`, **not**
+`kubectl port-forward`. This matters more than it sounds: the Kubernetes API
+only exposes a pod-scoped port-forward endpoint, so `port-forward svc/...`
+picks one pod at startup and tunnels to it for its whole life. Packets never
+reach the Service's ClusterIP, so kube-proxy's load balancing never runs — and
+once the HPA scaled out, every request would still hit the single pod chosen at
+the start. The table would report 5 replicas beside latency that never
+improved, with nothing logged to explain it. `minikube service` tunnels to the
+NodePort instead, and NodePort traffic does traverse kube-proxy.
+
+Set `GATEWAY_HOST` to point the suite anywhere else, such as a real
+LoadBalancer address:
+
+```bash
+GATEWAY_HOST=http://34.12.5.9 ./scripts/run-load-test.sh
+```
+
+Two further caveats:
+
+- **Verify the load actually spread.** After a run,
+  `sum by (pod) (rate(gateway_requests_total[1m]))` should show one series per
+  gateway pod at comparable rates. A single busy pod alongside several idle
+  ones means the scaling numbers are not measuring what they appear to.
+- **The HPA's scale-down window is 300s.** With the default 60s cooldown each
+  scenario inherits the previous one's replicas, so pod counts are cumulative
+  across an ascending run. Set `COOLDOWN=300` for independent starting
+  conditions at the cost of a much longer suite.
+
+A 429 is counted as a Locust failure but is the platform working as designed;
+the failure breakdown in `<scenario>_failures.csv` separates `rate_limited`
+from genuine errors.
 
 ## Tuning the rate limit
 

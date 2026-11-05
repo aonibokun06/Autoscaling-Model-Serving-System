@@ -21,6 +21,12 @@ spec:
     metadata:
       labels:
         app: vllm
+      annotations:
+        # vLLM exposes Prometheus metrics on its main port with no extra flag.
+        # Picked up by the kubernetes-pods scrape job in k8s/prometheus/.
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+        prometheus.io/path: "/metrics"
     spec:
       securityContext:
         # vLLM's CPU backend calls NUMA syscalls (get_mempolicy, migrate_pages)

@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus-service
+  namespace: llm-platform
+  labels:
+    app: prometheus
+spec:
+  # NodePort so the Prometheus UI can be opened during development. Unlike the
+  # gateway this is a debugging surface, not part of the request path -- a real
+  # deployment would keep it ClusterIP behind an authenticated ingress.
+  type: NodePort
+  selector:
+    app: prometheus
+  ports:
+    - name: http
+      port: 9090
+      targetPort: http
+      nodePort: 30090

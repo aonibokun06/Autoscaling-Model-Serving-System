@@ -1,0 +1,76 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus
+  namespace: llm-platform
+  labels:
+    app: prometheus
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: prometheus
+  strategy:
+    # Storage is a single emptyDir that cannot be mounted by two pods at once.
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: prometheus
+    spec:
+      serviceAccountName: prometheus
+      securityContext:
+        # The prom/prometheus image runs as uid 65534 (nobody). fsGroup makes
+        # the storage volume group-writable by that user; without it Prometheus
+        # exits immediately with a permission error on its data directory.
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+      containers:
+        - name: prometheus
+          image: prom/prometheus:latest
+          args:
+            - --config.file=/etc/prometheus/prometheus.yml
+            - --storage.tsdb.path=/prometheus
+            # Local development: no need to retain a load test forever, and
+            # this bounds disk use inside the minikube VM.
+            - --storage.tsdb.retention.time=6h
+            # Allows POSTing to /-/reload to pick up config changes without
+            # restarting the pod and losing the in-memory series.
+            - --web.enable-lifecycle
+          ports:
+            - name: http
+              containerPort: 9090
+          resources:
+            requests:
+              memory: "256Mi"
+              cpu: "100m"
+            limits:
+              memory: "512Mi"
+              cpu: "500m"
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /-/healthy
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 30
+          volumeMounts:
+            - name: config
+              mountPath: /etc/prometheus
+            - name: storage
+              mountPath: /prometheus
+      volumes:
+        - name: config
+          configMap:
+            name: prometheus-config
+        # emptyDir: metrics are lost when the pod restarts. Acceptable here,
+        # since load-test results are exported at the end of each run. A
+        # PersistentVolumeClaim would be the production choice.
+        - name: storage
+          emptyDir: {}

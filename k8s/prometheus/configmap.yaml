@@ -1,0 +1,66 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-config
+  namespace: llm-platform
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 15s
+      evaluation_interval: 15s
+
+    scrape_configs:
+      # ----------------------------------------------------------------------
+      # Pod-level discovery, not Service-level.
+      #
+      # Scraping gateway-service would round-robin across replicas, so each
+      # 15s sample would come from an arbitrary pod and the resulting series
+      # would be incoherent -- counters appearing to jump backwards as the
+      # scrape lands on a different replica. Discovering pods directly yields
+      # one series per pod, which is what makes autoscaling observable:
+      # count(gateway_active_requests) tracks the replica count.
+      # ----------------------------------------------------------------------
+      - job_name: kubernetes-pods
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces:
+              names: [llm-platform]
+
+        relabel_configs:
+          # Opt-in: only scrape pods annotated prometheus.io/scrape: "true".
+          - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+            action: keep
+            regex: "true"
+
+          # Honour prometheus.io/path if set, else default to /metrics.
+          - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_path]
+            action: replace
+            target_label: __metrics_path__
+            regex: (.+)
+
+          # Rewrite the target address to the port named in
+          # prometheus.io/port, since the pod IP alone carries no port.
+          - source_labels:
+              [__address__, __meta_kubernetes_pod_annotation_prometheus_io_port]
+            action: replace
+            regex: ([^:]+)(?::\d+)?;(\d+)
+            replacement: $1:$2
+            target_label: __address__
+
+          # Carry pod identity into labels so metrics can be grouped by
+          # component and individual replicas can be told apart.
+          - source_labels: [__meta_kubernetes_pod_label_app]
+            action: replace
+            target_label: app
+          - source_labels: [__meta_kubernetes_pod_name]
+            action: replace
+            target_label: pod
+          - source_labels: [__meta_kubernetes_namespace]
+            action: replace
+            target_label: namespace
+
+          # Terminating pods keep reporting until they disappear; dropping
+          # them avoids gaps that look like failed scrapes during scale-down.
+          - source_labels: [__meta_kubernetes_pod_phase]
+            action: drop
+            regex: (Succeeded|Failed|Pending)
