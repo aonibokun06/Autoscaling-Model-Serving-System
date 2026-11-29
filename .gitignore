@@ -5,6 +5,10 @@ gateway/gateway
 *.env
 .env
 
-# Locust output
+# Locust output (summaries live in README.md)
 load-testing/results/
+load-testing/results-*/
 *.csv
+
+# Python bytecode
+__pycache__/

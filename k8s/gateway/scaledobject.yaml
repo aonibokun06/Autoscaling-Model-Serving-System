@@ -1,0 +1,59 @@
+# Autoscales the gateway on in-flight requests, read from Prometheus by KEDA.
+#
+# Replaces a CPU-based HPA (50% of a 100m request). Under a 20-user load test
+# that HPA never scaled: the gateway sat at 1-3% CPU while up to 20 requests
+# were in flight on one pod, because each request spends almost all of its
+# time waiting on vLLM, not using gateway CPU. Concurrency is the honest load
+# signal for a proxy like this.
+#
+# KEDA does not scale pods itself. It creates and manages an ordinary HPA
+# (keda-hpa-gateway) and serves it this Prometheus query through the
+# external metrics API.
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: gateway
+  namespace: llm-platform
+spec:
+  scaleTargetRef:
+    name: gateway
+  minReplicaCount: 1
+  maxReplicaCount: 5
+  # No pollingInterval: with minReplicaCount above 0 it does not affect
+  # scaling. The HPA itself asks KEDA for the metric every 15s.
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleUp:
+          # React quickly to load arriving: at most double, or +2 pods, per 30s.
+          stabilizationWindowSeconds: 30
+          policies:
+            - type: Percent
+              value: 100
+              periodSeconds: 30
+            - type: Pods
+              value: 2
+              periodSeconds: 30
+          selectPolicy: Max
+        scaleDown:
+          # Deliberately slow, so the count does not thrash between load-test
+          # scenarios or drop pods that are still draining requests.
+          stabilizationWindowSeconds: 300
+          policies:
+            - type: Pods
+              value: 1
+              periodSeconds: 60
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus-service.llm-platform.svc:9090
+        # Total in-flight requests across all gateway pods. Averaged over a
+        # minute because a single scrape catches a noisy instant. Prometheus
+        # discovers pods individually, so this sums every replica.
+        query: sum(avg_over_time(gateway_active_requests{app="gateway"}[1m]))
+        # Target in-flight requests per pod. With the default AverageValue
+        # metric type, the HPA divides the query result by the replica count,
+        # so desired replicas = ceil(total in flight / 4).
+        threshold: "4"
+        # Below this total, the scaler reports itself inactive.
+        activationThreshold: "0"

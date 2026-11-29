@@ -13,6 +13,9 @@ GATEWAY_IMAGE="gateway:v1"
 # The CPU build, not vllm/vllm-openai (which is CUDA-only and will not start
 # without a GPU). The -arm64 tag targets Apple Silicon.
 VLLM_IMAGE="vllm/vllm-openai-cpu:latest-arm64"
+# Autoscales the gateway on in-flight requests. 2.21 supports Kubernetes
+# 1.34-1.36; check https://keda.sh/docs/latest/operate/cluster/ before bumping.
+KEDA_VERSION="2.21.1"
 
 log()  { printf "\n\033[1;34m==>\033[0m %s\n" "$*"; }
 warn() { printf "\033[1;33m[warn]\033[0m %s\n" "$*"; }
@@ -32,17 +35,28 @@ if minikube status --format '{{.Host}}' 2>/dev/null | grep -q Running; then
   log "minikube already running"
 else
   log "Starting minikube"
-  # The docker driver on Docker Desktop shares the Desktop VM's resources, so
-  # these flags are advisory: the node reports whatever Docker Desktop allows.
-  minikube start --driver=docker --cpus=4 --memory=6144 --disk-size=40g
+  # --memory is a hard cap on the node container, even though kubectl reports
+  # the whole Docker Desktop VM's memory. The default fits OPT-125M; the
+  # optional Gemma setup needs 9216 (see scripts/use-gemma.sh).
+  minikube start --driver=docker --cpus=4 --memory="${MINIKUBE_MEMORY:-6144}" --disk-size=40g
 fi
 
-log "Enabling metrics-server (required: the HPA has no CPU data without it)"
+log "Enabling metrics-server (powers kubectl top, used to record gateway CPU)"
 minikube addons enable metrics-server
 
+# Server-side apply because KEDA's CRDs exceed the size limit of the
+# annotation that client-side apply writes.
+log "Installing KEDA ${KEDA_VERSION}"
+kubectl apply --server-side \
+  -f "https://github.com/kedacore/keda/releases/download/v${KEDA_VERSION}/keda-${KEDA_VERSION}.yaml" >/dev/null
+kubectl wait --for=condition=available --timeout=240s deployment --all -n keda
+
 # --- images -------------------------------------------------------------------
-log "Building gateway image"
-docker build --provenance=false -t "$GATEWAY_IMAGE" "$REPO_ROOT/gateway"
+# Built inside minikube's own Docker daemon rather than built on the host and
+# side-loaded: `minikube image load` silently keeps an existing image with the
+# same tag, so a rebuilt gateway:v1 never reached the cluster.
+log "Building gateway image inside minikube"
+minikube image build -t "$GATEWAY_IMAGE" "$REPO_ROOT/gateway"
 
 if ! docker image inspect "$VLLM_IMAGE" >/dev/null 2>&1; then
   log "Pulling vLLM CPU image (~0.9GB compressed, one time)"
@@ -51,17 +65,12 @@ fi
 
 # minikube keeps its own image store, so images must be side-loaded. Skipped
 # when already present, since the vLLM transfer moves ~3.6GB and takes minutes.
-log "Loading images into minikube"
-for img in "$GATEWAY_IMAGE" "$VLLM_IMAGE"; do
-  if minikube image ls 2>/dev/null | grep -q "$(echo "$img" | sed 's/^docker.io\///')"; then
-    echo "  already in cluster: $img"
-  else
-    echo "  loading: $img"
-    minikube image load "$img"
-  fi
-done
-# The gateway image changes whenever main.go does, so always refresh it.
-minikube image load "$GATEWAY_IMAGE"
+log "Loading vLLM image into minikube"
+if minikube image ls 2>/dev/null | grep -q "$(echo "$VLLM_IMAGE" | sed 's/^docker.io\///')"; then
+  echo "  already in cluster: $VLLM_IMAGE"
+else
+  minikube image load "$VLLM_IMAGE"
+fi
 
 # --- manifests ----------------------------------------------------------------
 log "Applying manifests"

@@ -10,10 +10,12 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
@@ -85,6 +87,7 @@ type config struct {
 	vllmURL        string
 	model          string
 	requestTimeout time.Duration
+	maxConnAge     time.Duration
 	clients        map[string]*client // api key -> client
 }
 
@@ -147,6 +150,11 @@ func loadConfig() (*config, error) {
 		return nil, fmt.Errorf("REQUEST_TIMEOUT: %w", err)
 	}
 	cfg.requestTimeout = timeout
+
+	cfg.maxConnAge, err = time.ParseDuration(envOr("MAX_CONN_AGE", "30s"))
+	if err != nil || cfg.maxConnAge <= 0 {
+		return nil, fmt.Errorf("MAX_CONN_AGE: must be a positive duration")
+	}
 
 	raw := os.Getenv("API_KEYS")
 	if raw == "" {
@@ -212,6 +220,28 @@ func (s *server) rateLimit(c *gin.Context) {
 			"client": cl.name,
 		})
 		return
+	}
+	c.Next()
+}
+
+// connStartKey stores, on every request's context, when its TCP connection was
+// accepted. Set once per connection by http.Server.ConnContext.
+type connStartKey struct{}
+
+// capConnAge asks the client to reconnect once its connection is older than
+// maxConnAge, by answering with "Connection: close" (net/http then closes the
+// connection after this response).
+//
+// Without it, autoscaling adds pods that receive no traffic. kube-proxy picks
+// a pod once per TCP connection, not per request, and HTTP clients reuse one
+// keep-alive connection indefinitely. In a 20-user load test the HPA scaled
+// to 4 replicas, but the 2 newest served zero requests: every client had
+// connected while only 2 pods existed. Forcing a periodic reconnect gives
+// kube-proxy a fresh choice, so new pods pick up load within maxConnAge.
+func (s *server) capConnAge(c *gin.Context) {
+	if start, ok := c.Request.Context().Value(connStartKey{}).(time.Time); ok &&
+		time.Since(start) > s.cfg.maxConnAge {
+		c.Header("Connection", "close")
 	}
 	c.Next()
 }
@@ -349,7 +379,7 @@ func main() {
 		gin.SetMode(gin.ReleaseMode)
 	}
 	r := gin.New()
-	r.Use(gin.Recovery())
+	r.Use(gin.Recovery(), s.capConnAge)
 
 	// Unauthenticated: kubelet probes /health, Prometheus scrapes /metrics.
 	// Both are cluster-internal only; the Service exposes 8080 as a whole,
@@ -364,10 +394,18 @@ func main() {
 	for _, cl := range cfg.clients {
 		names = append(names, cl.name)
 	}
-	log.Printf("gateway listening on :%s vllm=%s model=%s clients=%s",
-		cfg.port, cfg.vllmURL, cfg.model, strings.Join(names, ","))
+	log.Printf("gateway listening on :%s vllm=%s model=%s clients=%s max_conn_age=%s",
+		cfg.port, cfg.vllmURL, cfg.model, strings.Join(names, ","), cfg.maxConnAge)
 
-	if err := r.Run(":" + cfg.port); err != nil {
+	srv := &http.Server{
+		Addr:    ":" + cfg.port,
+		Handler: r,
+		// Record when each connection was accepted, for capConnAge.
+		ConnContext: func(ctx context.Context, _ net.Conn) context.Context {
+			return context.WithValue(ctx, connStartKey{}, time.Now())
+		},
+	}
+	if err := srv.ListenAndServe(); err != nil {
 		log.Fatalf("server: %v", err)
 	}
 }

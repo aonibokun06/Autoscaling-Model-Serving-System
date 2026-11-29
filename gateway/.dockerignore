@@ -1,3 +1,6 @@
-Dockerfile
+# The Dockerfile must stay in the build context: `minikube image build`
+# honours this file literally and fails if the Dockerfile is excluded.
 .dockerignore
 *.md
+# Locally compiled binary (~33MB); the image builds its own.
+gateway

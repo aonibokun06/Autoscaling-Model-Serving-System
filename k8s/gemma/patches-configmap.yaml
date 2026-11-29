@@ -1,0 +1,30 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vllm-patches
+  namespace: llm-platform
+data:
+  # Python imports a module named sitecustomize at the start of every process,
+  # so this applies to the vLLM API server, engine and worker alike.
+  sitecustomize.py: |
+    """Let torch.compile trace code that calls platform.uname().
+
+    torch.compile rebuilds named tuples by passing every item back to the
+    constructor. On Python 3.12, platform.uname_result yields 6 items but its
+    constructor accepts 5, so Gemma 3 crashed during warmup with
+    "uname_result_base.__new__() takes 6 positional arguments but 7 were given".
+
+    Accept the sixth item (processor) and ignore it; it is still computed on
+    demand. Remove once the vLLM image ships a torch without this bug.
+    """
+
+    import platform
+
+    _original_new = platform.uname_result.__new__
+
+
+    def _new(cls, system, node, release, version, machine, _processor=None):
+        return _original_new(cls, system, node, release, version, machine)
+
+
+    platform.uname_result.__new__ = staticmethod(_new)

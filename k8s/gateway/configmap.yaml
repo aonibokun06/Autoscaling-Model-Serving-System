@@ -17,3 +17,8 @@ data:
   # Locust's 30s client timeout so the gateway returns a clean 502 rather than
   # leaving the caller to time out on its own.
   REQUEST_TIMEOUT: "25s"
+
+  # Clients are asked to reconnect once their connection is this old, so that
+  # pods added by the autoscaler start receiving traffic (see capConnAge in
+  # main.go). Shorter rebalances faster at the cost of more TCP handshakes.
+  MAX_CONN_AGE: "30s"

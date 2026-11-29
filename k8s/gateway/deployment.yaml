@@ -6,7 +6,7 @@ metadata:
   labels:
     app: gateway
 spec:
-  # Starting point only. The HPA owns this field once it is running, so do not
+  # Starting point only. The HPA that KEDA creates owns this field, so do not
   # expect it to stay at 1 -- and avoid re-applying this manifest mid-test, as
   # that would briefly reset the replica count the HPA has chosen.
   replicas: 1
@@ -38,8 +38,8 @@ spec:
       containers:
         - name: gateway
           image: gateway:v1
-          # Side-loaded via `minikube image load`; there is no registry to pull
-          # from, so this must not be Always.
+          # Built inside minikube by `minikube image build` (see setup.sh); there
+          # is no registry to pull from, so this must not be Always.
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false
@@ -55,10 +55,9 @@ spec:
             - secretRef:
                 name: gateway-secret
           resources:
-            # The request is what the HPA measures against: at a 50% CPU
-            # target, scaling triggers once average usage exceeds 50m per pod.
-            # Deliberately small so the autoscaler responds visibly under a
-            # modest Locust load.
+            # Scaling is driven by in-flight requests (scaledobject.yaml), not
+            # CPU, so this request only reserves capacity. Under a 20-user load
+            # test the pod used 1-3m of it.
             requests:
               memory: "64Mi"
               cpu: "100m"

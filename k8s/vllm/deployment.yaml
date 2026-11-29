@@ -63,10 +63,11 @@ spec:
             # 1Gi is ample for OPT-125M at --max-model-len=512.
             - name: VLLM_CPU_KVCACHE_SPACE
               value: "1"
-            # Leave one core for the API server process so inference threads
-            # do not starve request handling.
-            - name: VLLM_CPU_NUM_OF_RESERVED_CPU
-              value: "1"
+            # Pin inference to 2 threads, leaving 1 of the 3-CPU limit for the
+            # API server. The default ("auto") counts the node's CPUs, not the
+            # limit: it started 7 threads here and was heavily CPU-throttled.
+            - name: VLLM_CPU_OMP_THREADS_BIND
+              value: "0-1"
           resources:
             requests:
               memory: "3Gi"

@@ -1,0 +1,41 @@
+# Changes to k8s/vllm/deployment.yaml needed to serve Gemma 3 270M.
+# A partial manifest, merged in by scripts/use-gemma.sh. Do not apply directly.
+spec:
+  template:
+    spec:
+      containers:
+        - name: vllm
+          # args replaces the whole list, so shared flags are repeated here.
+          args:
+            - google/gemma-3-270m
+            - --dtype=bfloat16
+            - --max-model-len=512
+            # Caps concurrent sequences, which bounds the memory used per batch.
+            - --max-num-seqs=32
+            - --host=0.0.0.0
+            - --port=8000
+          env:
+            # Loads the startup patch in patches-configmap.yaml, which
+            # torch.compile needs in order to build Gemma 3.
+            - name: PYTHONPATH
+              value: /opt/vllm-patches
+            # Gemma is a gated model: the download needs a Hugging Face token
+            # from an account that has accepted the license. The Secret is
+            # created by hand so the token never lands in the repo.
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: hf-token
+                  key: HF_TOKEN
+          resources:
+            limits:
+              # Used ~6.6GiB in testing. OOMKilled at 5Gi.
+              memory: "7Gi"
+          volumeMounts:
+            - name: patches
+              mountPath: /opt/vllm-patches
+              readOnly: true
+      volumes:
+        - name: patches
+          configMap:
+            name: vllm-patches

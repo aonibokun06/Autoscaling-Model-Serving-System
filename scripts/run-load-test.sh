@@ -56,11 +56,13 @@ command -v kubectl >/dev/null 2>&1 || die "kubectl not found"
 kubectl get deployment gateway -n "$NAMESPACE" >/dev/null 2>&1 \
   || die "gateway not deployed. Run ./scripts/setup.sh first."
 
-kubectl get hpa gateway-hpa -n "$NAMESPACE" >/dev/null 2>&1 \
-  || warn "gateway-hpa not found; replica counts will not change"
+# KEDA creates and manages this HPA from k8s/gateway/scaledobject.yaml.
+HPA_NAME="keda-hpa-gateway"
+kubectl get hpa "$HPA_NAME" -n "$NAMESPACE" >/dev/null 2>&1 \
+  || warn "$HPA_NAME not found (is KEDA installed?); replica counts will not change"
 
-# metrics-server feeds the HPA. Without it the HPA reports <unknown> and never
-# scales, which would silently invalidate the whole point of the exercise.
+# metrics-server is no longer what drives scaling, but the sampler still
+# records gateway CPU, to show that CPU stays flat while the pod count rises.
 if ! kubectl top pods -n "$NAMESPACE" >/dev/null 2>&1; then
   die "metrics-server is not serving. Run: minikube addons enable metrics-server"
 fi
@@ -114,17 +116,20 @@ echo "  gateway reachable"
 # separately and correlated by timestamp afterwards.
 sample_hpa() {
   local out="$1"
-  echo "timestamp,ready_pods,hpa_targets,hpa_replicas,gateway_cpu_millicores" > "$out"
+  echo "timestamp,ready_pods,inflight_per_pod,hpa_desired,gateway_cpu_millicores" > "$out"
   while true; do
-    local ts pods targets replicas cpu
+    local ts pods hpa inflight desired cpu
     ts=$(date +%H:%M:%S)
     pods=$(kubectl get pods -n "$NAMESPACE" -l app=gateway --no-headers 2>/dev/null \
-           | grep -c "1/1" || echo 0)
-    targets=$(kubectl get hpa gateway-hpa -n "$NAMESPACE" --no-headers 2>/dev/null | awk '{print $4}')
-    replicas=$(kubectl get hpa gateway-hpa -n "$NAMESPACE" --no-headers 2>/dev/null | awk '{print $7}')
+           | grep -c "1/1" || true)
+    # jsonpath rather than column positions: the TARGETS column contains
+    # spaces, which shifts every field after it.
+    hpa=$(kubectl get hpa "$HPA_NAME" -n "$NAMESPACE" -o \
+          jsonpath='{.status.currentMetrics[0].external.current.averageValue} {.status.desiredReplicas}' 2>/dev/null || true)
+    read -r inflight desired <<< "$hpa"
     cpu=$(kubectl top pods -n "$NAMESPACE" --no-headers 2>/dev/null \
           | awk '/gateway/ {gsub(/m/,"",$2); s+=$2} END {print s+0}')
-    echo "${ts},${pods},${targets:-NA},${replicas:-NA},${cpu}" >> "$out"
+    echo "${ts},${pods:-0},${inflight:-NA},${desired:-NA},${cpu}" >> "$out"
     sleep 10
   done
 }
@@ -185,7 +190,7 @@ for entry in "${SCENARIOS[@]}"; do
   # The Aggregated row carries totals across all three prompt profiles.
   awk -F, -v n="$name" -v p="$pods" '
     $1=="" || $2=="Aggregated" {
-      reqs=$3; fails=$4; p50=$6; p95=$11; rps=$10;
+      reqs=$3; fails=$4; p50=$12; p95=$17; rps=$10;
       printf "%-10s %8s %8.1f %8.2f %8s %8s %8s\n", n, reqs, (reqs?fails/reqs*100:0), rps, p50, p95, p
     }' "$f" | head -1
 done
